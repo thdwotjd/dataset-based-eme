@@ -285,6 +285,15 @@ class SingleRunner():
         :returns: Output amplitudes after the lumped matrix.
         :rtype: np.ndarray
         """
+        self._calculate_lumped_smatrix()
+        input_amplitudes = np.array(input_amplitudes)
+        if not self._is_input_amplitudes_okay(input_amplitudes): return
+        input_amplitudes = self._convert_input(input_amplitudes)
+
+        result = self._lumped_smatrix @ input_amplitudes
+        return result
+
+    def _calculate_lumped_smatrix(self):
         if not self._is_lumped_smatrix_calculated:
             smatrix = deepcopy(self._smatrix)
             length = self._smatrix.shape[0]
@@ -300,13 +309,6 @@ class SingleRunner():
             self._lumped_smatrix = accumulated_smatrix
             self._is_lumped_smatrix_calculated = True
         
-        input_amplitudes = np.array(input_amplitudes)
-        if not self._is_input_amplitudes_okay(input_amplitudes): return
-        input_amplitudes = self._convert_input(input_amplitudes)
-
-        result = self._lumped_smatrix @ input_amplitudes
-        return result
-    
     #endregion main functions
     
 
@@ -318,6 +320,8 @@ class SingleRunner():
             input_amplitudes: numpy ndarray
         It checks the input amplitudes shape
         """
+        if hasattr(self._propagator_instance, "guided"):
+            return input_amplitudes.shape == (self._propagator_instance.guided[0].sum(),)
         initial_mode_mask = self._radiation_mode_mask[0]
         non_rad_count = np.count_nonzero(initial_mode_mask == False)
 
@@ -328,6 +332,10 @@ class SingleRunner():
             return 0
         
     def _convert_input(self, input_amplitudes):
+        if hasattr(self._propagator_instance, "guided"):
+            result = np.zeros(2*self._mode_count, complex)
+            result[np.flatnonzero(self._propagator_instance.guided[0])] = input_amplitudes
+            return result
         total_mode_num = self._radiation_mode_mask.shape[1]
         initial_mode_mask = self._radiation_mode_mask[0]
         non_rad_count = np.count_nonzero(initial_mode_mask == False)

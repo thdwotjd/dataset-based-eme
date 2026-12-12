@@ -25,6 +25,16 @@ class Runner():
             runner = SingleRunner(propagator_instance.propagator, input_amplitudes)
             self.runner = runner
             self._is_multirunner = 0
+
+    def mode_power_matrix(self):
+        """All guided output powers for independent unit left-port launches."""
+        from ..roughness.eme import mode_power
+        if self._is_multirunner:
+            raise ValueError("mode_power_matrix requires a single geometry.")
+        runner = self.runner
+        eme = runner._propagator_instance
+        runner._calculate_lumped_smatrix()
+        return mode_power(eme, runner._lumped_smatrix, getattr(eme, "radiated", None))
     
     def propagate(self, input_amplitudes: list):
         """Propagate through each segment and record sectional amplitudes.

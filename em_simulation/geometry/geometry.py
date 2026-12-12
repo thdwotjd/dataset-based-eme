@@ -58,7 +58,13 @@ class Geometry():
             additional_overlap_dict = self._reduce_mode_number_overlap_dict(additional_overlap_dict)
 
         # reorder data by best overlap modes
-        mode_links = self._generate_mode_links(overlap_ab)
+        tracking = overlap_ab
+        if getattr(getattr(self.data, "couplings", None), "records", None):
+            # The -H* block is insensitive in magnitude to the modal phase.
+            n = overlap_ab.shape[-1] // 2
+            tracking = overlap_ab.copy()
+            tracking[:, :n, :n] = -overlap_ab[:, :n, n:]
+        mode_links = self._generate_mode_links(tracking)
         tracking_mode_names = self._generate_tracking_mode_names(mode_links)
         mode_present = self._generate_mode_presence(tracking_mode_names)
 

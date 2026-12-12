@@ -1,4 +1,6 @@
 import sys
+import importlib.util
+from ..roughness.dataset import Couplings
 import pickle
 from itertools import product
 from copy import deepcopy
@@ -90,7 +92,7 @@ class DataUpdater:
         be instantiated in unit tests.
     :type is_testmode: bool
     """
-    def __init__(self, data_directory, is_testmode = False):
+    def __init__(self, data_directory, is_testmode = False, *, roughness=None, hide=False):
         """Build the updater and load dataset metadata.
 
         :param data_directory: Directory containing the FDE workspace and
@@ -99,17 +101,28 @@ class DataUpdater:
         :param is_testmode: Skip calls into MODE so tests can operate without
             the external dependency.
         :type is_testmode: bool
+        :param roughness: RoughnessDatasetConfig for new power-normalized data.
+        :param hide: Start MODE hidden when acquiring data.
         """
+        data_directory = os.fspath(data_directory)
         self.data_directory = data_directory
         self._is_testmode = is_testmode
         
+        # Multiple datasets in one process must not share dataset_info via sys.modules.
+        spec = importlib.util.spec_from_file_location(
+            "dataset_info", os.path.join(data_directory, "dataset_info.py")
+        )
+        module = importlib.util.module_from_spec(spec)
+        sys.path.insert(0, os.path.abspath(data_directory))
         try:
-            sys.path.append(data_directory)
-            from dataset_info import DatasetInfo
-            self.data_info = DatasetInfo()
-        except:
-            print("Failed to import Dataset")
-            return
+            spec.loader.exec_module(module)
+            self.data_info = module.DatasetInfo()
+        finally:
+            sys.path.pop(0)
+        self.roughness_config = roughness
+        if (roughness and not is_testmode and not callable(roughness.boundaries)
+                and not callable(getattr(self.data_info, "roughness_walls", None))):
+            raise ValueError("Define DatasetInfo.roughness_walls(parameters) or config.boundaries.")
         
         file_names = config["file_names"]
         self.FDE_file = os.path.join(data_directory, file_names["fde"])
@@ -120,9 +133,6 @@ class DataUpdater:
         # self.overlap_filename = data_directory + "/overlap.pkl"
         # self.neff_filename = data_directory + "/neff.pkl"
         # self.TE_pol_filename = data_directory + "/TE_pol.pkl"
-
-        if not is_testmode:
-            self.mode = lumapi.MODE(filename = self.FDE_file)
 
         self.parameter_names = self.get_parameter_names()
         self.parameter_types = self.get_parameter_types()
@@ -138,6 +148,10 @@ class DataUpdater:
         self.overlap = self.load_dict_from_pickle(self.overlap_filename)
         self.neff = self.load_dict_from_pickle(self.neff_filename)
         self.TE_pol = self.load_dict_from_pickle(self.TE_pol_filename)
+
+        self.couplings = Couplings(self, roughness)
+        if not is_testmode:
+            self.mode = lumapi.MODE(filename=self.FDE_file, hide=hide)
 
     def update_dataset(self, parameter_names, parameter_values):
         """
@@ -310,15 +324,19 @@ class DataUpdater:
     def save_data(self):
         if self._is_testmode:
             return
+        if self.couplings.records and not self.roughness_config:
+            return
         self.save_dict_to_pickle(self.overlap, self.overlap_filename)
         self.save_dict_to_pickle(self.neff, self.neff_filename)
         self.save_dict_to_pickle(self.TE_pol, self.TE_pol_filename)
-        pass
+        self.couplings.save(self)
 
     def load_data(self):
         self.overlap = self.load_dict_from_pickle(self.overlap_filename)
         self.neff = self.load_dict_from_pickle(self.neff_filename)
         self.TE_pol = self.load_dict_from_pickle(self.TE_pol_filename)
+
+        self.couplings = Couplings(self, self.roughness_config)
 
     def check_data_point_in_dataset(self, param_point):
         test1 = (param_point in self.overlap)
@@ -346,6 +364,8 @@ class DataUpdater:
         pass
 
     def calc_data_point(self, parameter_point):
+        if self.roughness_config or self.couplings.records:
+            return self.calc_data_point_modified(parameter_point)
         print("calc_data_point() is deprecated")
         adj_points = self.get_adjacent_points(parameter_point)
         self.set_FDE_sweep(parameter_point, adj_points)
@@ -360,25 +380,46 @@ class DataUpdater:
         is_calculated = 0
         adj_points = self.get_adjacent_points(parameter_point)
         adj_points = self.filter_out_calculated_points(parameter_point, adj_points)
-        if len(adj_points) == 0:
+        if self._is_testmode and self.couplings.records and self.check_data_point_in_dataset(parameter_point):
+            # Running a stored subpath needs only the junctions it traverses.
+            return is_calculated
+        if not adj_points and (not self.roughness_config or parameter_point in self.overlap):
             # print("All points are already calculated, parameter point: ", parameter_point)
             return is_calculated
         elif self._is_testmode:
             raise TestModeError("The dataset update was attempted in test mode")
         
-        # if _is_variable_FDE:
-        self.set_FDE_sweep_variable_FDE_size(parameter_point, adj_points)
-        # else:
-        # self.set_FDE_sweep_modified(parameter_point, adj_points)
-        self.run_FDE_sweep()
-        neff, TE_pol, overlaps = self.post_process_sweep_data_modified(parameter_point, adj_points)
-
+        if self.couplings.records and not self.roughness_config:
+            raise ValueError("Reopen with RoughnessDatasetConfig to acquire more points.")
+        if self.roughness_config and not adj_points:
+            # A single-point MODE sweep can squeeze away the sweep dimension.
+            e, h, x, y = self.find_mode_fields(parameter_point)
+            n = self.mode_numbers
+            fields = np.zeros((2, 1, 2*n, 3, len(x), len(y)), complex)
+            fields[:, 0, :n] = np.stack([e, h]).transpose(0, 1, 4, 2, 3)
+            neff = np.zeros((1, 2*n), complex)
+            pol = np.zeros((1, 2*n))
+            for m in range(n):
+                name = f"FDE::data::mode{m+1}"
+                neff[0, m] = oct.correct_gain_modified(np.squeeze(self.mode.getdata(name, "neff")))
+                pol[0, m] = np.squeeze(self.mode.getdata(name, "TE polarization fraction"))
+            neff, TE_pol, overlaps = self._process_fields(
+                parameter_point, [], neff, pol, fields[0], fields[1], x, y)
+        else:
+            self.set_FDE_sweep_variable_FDE_size(parameter_point, adj_points)
+            self.run_FDE_sweep()
+            neff, TE_pol, overlaps = self.post_process_sweep_data_modified(parameter_point, adj_points)
         
         if not parameter_point in self.overlap:
             self.overlap[parameter_point] = dict()
             self.neff[parameter_point] = neff[parameter_point]
             self.TE_pol[parameter_point] = TE_pol[parameter_point]
         
+        if self.roughness_config:
+            for point in [parameter_point] + list(adj_points):
+                self.overlap.setdefault(point, {}).setdefault(point, overlaps[point][point])
+                self.neff.setdefault(point, neff[point])
+                self.TE_pol.setdefault(point, TE_pol[point])
         for adj_point in adj_points:
             self.overlap[parameter_point][adj_point] = overlaps[parameter_point][adj_point]
             if not adj_point in self.overlap:
@@ -577,6 +618,8 @@ class DataUpdater:
             with open(filename, 'wb') as file:
                 pickle.dump(data, file)
         except Exception as e:
+            if self.roughness_config:
+                raise
             print(f"Failed to save data to {filename}: {str(e)}")
 
 
@@ -584,12 +627,9 @@ class DataUpdater:
         try: # if file exists
             with open(filename, 'rb') as file:
                 return pickle.load(file)
-        except: # if file does not exists, generate and load file
-            with open(filename, 'wb') as file:
-                data = dict()
-                pickle.dump(data, file)
-            with open(filename, 'rb') as file:
-                return pickle.load(file)
+        except FileNotFoundError:
+            return {}
+
     #endregion load and save pickle file      
 
     #region FDE using functions. (set, run, getsweepresult, calc_overlaps, find_mode_fields)
@@ -877,6 +917,8 @@ class DataUpdater:
 
             E = np.squeeze(np.asarray(E_result["E"]))
             H = np.squeeze(np.asarray(H_result["H"]))
+            if number_of_points == 1 and E.ndim == H.ndim == 3:
+                E, H = E[:, :, None, :], H[:, :, None, :]
             try:
                 E = E.transpose(2, 3, 0, 1)
                 H = H.transpose(2, 3, 0, 1)
@@ -1053,7 +1095,6 @@ class DataUpdater:
         number_of_points = len(adj_points) + 1
         neff = np.zeros(shape = (number_of_points, 2*self.mode_numbers,), dtype=np.complex64)
         TE_pol = np.zeros(shape = (number_of_points, 2*self.mode_numbers,), dtype=np.float16)
-        overlaps = dict()
 
         # extract scalar sweep data
         for i in range(self.mode_numbers):
@@ -1075,11 +1116,19 @@ class DataUpdater:
                 [parameter_point] + list(adj_points)
             )
         
+        return self._process_fields(parameter_point, adj_points, neff, TE_pol, Efield, Hfield, x, y)
+
+    def _process_fields(self, parameter_point, adj_points, neff, TE_pol, Efield, Hfield, x, y):
+        overlaps = {}
         ## overlaps
         prop_axis = list({"x", "y", "z"} - {self.crosssection_x, self.crosssection_y})[0]
         prop_axis = 0 if prop_axis == 'x' else 1 if prop_axis == 'y' else 2
         # normalize field data
-        Efield, Hfield = oct.normalize_field(Efield, Hfield, x, y, prop_axis)
+        if getattr(self, "roughness_config", None):
+            self.couplings.acquire(self, [parameter_point] + list(adj_points),
+                                   Efield, Hfield, x, y, prop_axis, neff)
+        else:
+            Efield, Hfield = oct.normalize_field(Efield, Hfield, x, y, prop_axis)
 
         for i in range(self.mode_numbers):
             # backward propagating mode
@@ -1104,6 +1153,9 @@ class DataUpdater:
             neff_dict[adj_points[i]] = neff[i+1]
             TE_pol_dict[adj_points[i]] = TE_pol[i+1]
         
+        if getattr(self, "roughness_config", None):
+            for i, point in enumerate([parameter_point] + list(adj_points)):
+                overlaps[point][point] = self.calc_overlap(Efield[i], Hfield[i], x, y, prop_axis)
         return neff_dict, TE_pol_dict, overlaps
     
     def find_mode_fields(self, parameter_point):

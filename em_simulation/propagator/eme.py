@@ -11,6 +11,7 @@ class EME(Propagator):
         force_unitary:bool = False,
         stability_config=None,
         neff_interpolation:bool = False,
+        *, roughness=None,
     ):
         """Instantiate an eigenmode expansion propagator.
 
@@ -33,9 +34,24 @@ class EME(Propagator):
             varying dataset parameter for propagation phases. Interface
             overlaps and PML treatment are unchanged. Disabled by default.
         :type neff_interpolation: bool
+        :param roughness: RoughnessRun for a sampled or measured profile.
+            A power-normalized dataset always uses the reciprocal S path,
+            including the smooth reference when this argument is omitted.
         """
         self._is_composite_geometry = geometry._is_composite_geometry
-        if self._is_composite_geometry:
+        store = getattr(getattr(geometry, "data", None), "couplings", None)
+        stores = [getattr(getattr(g, "data", None), "couplings", None)
+                  for g in getattr(geometry, "_geometries", ())]
+        if roughness is not None or any(d and (d.records or d.config) for d in [store, *stores]):
+            from ..roughness.eme import RoughEME
+            if self._is_composite_geometry:
+                raise ValueError("Roughness requires a single dataset-backed geometry.")
+            self.propagator = RoughEME(
+                geometry, force_passive, force_unitary, stability_config,
+                neff_interpolation=neff_interpolation, roughness=roughness,
+            )
+            self._is_multipropagator = 0
+        elif self._is_composite_geometry:
             self.propagator = MultiEME(
                 geometry, force_passive, force_unitary, stability_config,
                 neff_interpolation=neff_interpolation,

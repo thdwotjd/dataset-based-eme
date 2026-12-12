@@ -22,3 +22,8 @@ from .propagator.eme import EME
 from .propagator.stability import EMEStabilityConfig
 
 from .runner.runner import Runner
+
+from .roughness.boundary import Sidewall, RoughnessDatasetConfig
+from .roughness.process import RoughnessPSD, RoughnessProfile, RoughnessRun
+from .roughness.statistics import roughness_statistics
+from .roughness.radiation import HomogeneousRadiation

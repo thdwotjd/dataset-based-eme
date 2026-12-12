@@ -24,6 +24,8 @@ Transmission, Reflection, Mode Coupling Analysis
 ---
 ## Documentation
 
+See [Sidewall roughness](docs/sidewall_roughness.md) for power-normalized FDE acquisition, all-pair crosstalk, reflection, radiation estimates and a runnable silicon example.
+
 Full project documentation is available on Read the Docs:
 
 <https://dataset-based-emedreme.readthedocs.io>

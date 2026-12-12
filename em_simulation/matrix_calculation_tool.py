@@ -12,7 +12,7 @@ em_simulator_path = os.path.dirname(current_directory)
 import ray
 
 
-if not ray.is_initialized():
+if os.getenv("DREME_AUTO_INIT_RAY", "1") != "0" and not ray.is_initialized():
     ray.init(ignore_reinit_error=True,
              runtime_env={
             "working_dir" : em_simulator_path,
